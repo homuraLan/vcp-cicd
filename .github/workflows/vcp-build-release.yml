@@ -885,12 +885,46 @@ jobs:
             }
           }
 
-          # 打包阶段的 runtime closure 校验要求 sharp 的平台二进制存在
-          if (Test-Path "node_modules/sharp") {
-            if (-not (Test-Path "node_modules/@img/sharp-win32-x64")) {
-              Write-Host "补装 sharp 的 win32-x64 二进制"
-              npm install --no-save @img/sharp-win32-x64
+          # 打包阶段的 runtime closure 校验要求 sharp 的平台二进制存在，
+          # 而且必须是已装的 sharp 自己声明的那一版。
+          #
+          # 不带版本号去装，拿到的是 npm 上的最新版。上游锁文件钉着旧版 sharp 时
+          # （2026-11-28 sharp 0.35.6 发布，上游锁的是 0.35.5），根目录装进来的是
+          # 0.35.6，sharp 真正依赖的 0.35.5 另装在它自己的 node_modules 里。
+          # 上游的打包校验按根目录里的文件列清单，electron-builder 只打包 sharp
+          # 实际依赖的那一份，两边对不上，报
+          #   Packaged runtime is missing closure entry: ...sharp-win32-x64-0.35.6.node
+          # 此后每一次桌面端构建都失败。
+          if (Test-Path "node_modules/sharp/package.json") {
+            $pkgName = "@img/sharp-win32-x64"
+            $pkgJson = "node_modules/$pkgName/package.json"
+            $sharpPkg = Get-Content "node_modules/sharp/package.json" -Raw -Encoding utf8 | ConvertFrom-Json
+            $want = $null
+            if ($sharpPkg.optionalDependencies) { $want = $sharpPkg.optionalDependencies.$pkgName }
+            if (-not $want) {
+              # sharp 换了平台二进制的分发方式：宁可在这里停下，也不要十分钟后在打包校验里失败
+              throw "sharp $($sharpPkg.version) 没有声明 $pkgName，平台二进制的装法需要重新核对"
             }
+            $have = $null
+            if (Test-Path $pkgJson) {
+              $have = (Get-Content $pkgJson -Raw -Encoding utf8 | ConvertFrom-Json).version
+            }
+            if ($have -ne $want) {
+              Write-Host "补装 sharp $($sharpPkg.version) 的 win32-x64 二进制 $want（现有: $(if ($have) { $have } else { '无' })）"
+              npm install --no-save "${pkgName}@${want}"
+              if ($LASTEXITCODE -ne 0) { throw "sharp 平台二进制安装失败" }
+              if (-not (Test-Path $pkgJson)) { throw "装完仍然没有 node_modules/$pkgName" }
+              $have = (Get-Content $pkgJson -Raw -Encoding utf8 | ConvertFrom-Json).version
+            }
+            # 装完再核对一遍：sharp 的平台包一向钉死版本号，根目录这份必须就是那一版，
+            # 并且真的带着 .node 文件。对不上就在这里停，别留到打包校验才发现。
+            if ($want -match '^\d+\.\d+\.\d+' -and $have -ne $want) {
+              throw "根目录的 $pkgName 是 $have，sharp $($sharpPkg.version) 要的是 $want"
+            }
+            if (-not (Get-ChildItem "node_modules/$pkgName/lib" -Filter "*.node" -ErrorAction SilentlyContinue)) {
+              throw "node_modules/$pkgName/lib 里没有 .node 文件"
+            }
+            Write-Host "sharp $($sharpPkg.version) 使用平台二进制 ${pkgName}@${have}"
           }
 
       - name: 重新编译原生模块
