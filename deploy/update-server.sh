@@ -28,6 +28,47 @@ if [ "$FORCE" != "1" ]; then
   fi
 fi
 
+# The image `docker compose up` would start for the app service: without arguments for the
+# project's own file set (COMPOSE_FILE in .env, or the default file names), with -f options for
+# an explicit one. Prints nothing when that cannot be determined. The resolved configuration
+# holds production settings, so only this one value ever leaves the pipe.
+app_image() {
+  docker compose "$@" config --format json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin)["services"]["app"].get("image") or "")
+except Exception:
+    pass
+' 2>/dev/null || true
+}
+# This script only writes docker-compose.override.yml. A compose file that the project loads
+# after it (listed in COMPOSE_FILE, for example) can fix the app image, and a project that does
+# not load the override at all ignores it. Recreating the service would then restart it on the
+# image it already runs, and the records at the end of this script would name a version that
+# is not running. Such a deployment is left exactly as it is.
+image_fixed_elsewhere() {
+  log "本项目的 compose 配置把 app 镜像定为 $1，docker-compose.override.yml 无法把它换成 $TARGET_IMAGE"
+  if [ "$FORCE" = "1" ]; then
+    log "没有重启服务。请先改掉或移除固定镜像的那一项配置，再重新部署"
+    [ "${GITHUB_ACTIONS:-}" != "true" ] || echo "::error title=服务端未更新::app 镜像被部署目录的其它 compose 配置固定为 $1，无法换成 $TARGET_IMAGE"
+    exit 1
+  fi
+  log "没有重启服务，也没有记录部署版本；到下个更新间隔再检查"
+  [ "${GITHUB_ACTIONS:-}" != "true" ] || echo "::warning title=服务端未更新::app 镜像被部署目录的其它 compose 配置固定为 $1，没有换成 $TARGET_IMAGE"
+  date -u +%s > "$POLICY_STAMP"
+  exit 0
+}
+# Cheap check before anything is pulled or written: the current override names an image, yet
+# the project resolves to a different one, so the override is not what decides it.
+if [ -f docker-compose.override.yml ]; then
+  PROJECT_IMAGE=$(app_image)
+  OVERRIDE_IMAGE=$(app_image -f docker-compose.yml -f docker-compose.override.yml)
+  if [ -n "$PROJECT_IMAGE" ] && [ -n "$OVERRIDE_IMAGE" ] && [ "$PROJECT_IMAGE" != "$OVERRIDE_IMAGE" ] \
+      && [ "$PROJECT_IMAGE" != "$TARGET_IMAGE" ] && grep -qF -- "$OVERRIDE_IMAGE" docker-compose.override.yml; then
+    image_fixed_elsewhere "$PROJECT_IMAGE"
+  fi
+fi
+
 # Snapshot the actual running image before pull: an upstream SHA tag can be rebuilt.
 mkdir -p .deploy-backup
 BACKUP_DIR=$(mktemp -d "$DEPLOY_DIR/.deploy-backup/server-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
@@ -59,15 +100,18 @@ if [ "$FORCE" != "1" ] && [ -n "$PREV_IMAGE_ID" ] && [ "$PREV_IMAGE_ID" = "$TARG
   date -u +%s > "$POLICY_STAMP"
   exit 0
 fi
-rollback() {
-  trap - ERR INT TERM
-  set +e
-  log "更新失败，恢复旧部署；备份保留于 $BACKUP_DIR"
+restore_override() {
   if [ "$HAD_OVERRIDE" = true ]; then
     cp -p "$BACKUP_DIR/docker-compose.override.yml" docker-compose.override.yml
   else
     rm -f docker-compose.override.yml
   fi
+}
+rollback() {
+  trap - ERR INT TERM
+  set +e
+  log "更新失败，恢复旧部署；备份保留于 $BACKUP_DIR"
+  restore_override
   if [ -n "$PREV_IMAGE_ID" ]; then
     # Restore mutable tags so a later ordinary compose up also resolves the old image.
     if [[ "$PREV_IMAGE" != *@* && "$PREV_IMAGE" != sha256:* ]]; then
@@ -96,6 +140,14 @@ rollback() {
 trap rollback ERR INT TERM
 # No git reset/clean, native-module deletion, or replacement of production data.
 cp "$NEXT_OVERRIDE" docker-compose.override.yml
+# Exact check, now that the new override is in place: the project must resolve to the target.
+# If it does not, put the old override back and stop before the service is touched.
+EFFECTIVE_IMAGE=$(app_image)
+if [ -n "$EFFECTIVE_IMAGE" ] && [ "$EFFECTIVE_IMAGE" != "$TARGET_IMAGE" ]; then
+  trap - ERR INT TERM
+  restore_override
+  image_fixed_elsewhere "$EFFECTIVE_IMAGE"
+fi
 log "重建服务（旧镜像与配置保留于 $BACKUP_DIR）"
 docker compose up -d --force-recreate --pull never
 runtime_ready() {

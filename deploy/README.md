@@ -27,6 +27,8 @@
 
 每次部署把原 override 和旧镜像 ID/本地回滚标签保留在 `.deploy-backup/server-*`。拉取前先固定旧镜像，避免同标签新镜像覆盖回滚目标。重建或健康检查失败会恢复原 override、旧镜像标签并重新启动旧版本；不会回滚或删除用户数据。备份和本地回滚标签保留供人工清理。
 
+脚本只改写 `docker-compose.override.yml`。如果部署目录的 compose 配置在它之后还有别的文件决定 `app` 的镜像（例如 `.env` 的 `COMPOSE_FILE` 追加了一个固定镜像的文件），或者项目根本不加载这个 override，改写它换不掉镜像：重建只会让服务在原镜像上白白重启一次，还会记下一个并没有在运行的版本。脚本用 `docker compose config` 核对项目实际解析出的镜像，遇到这种情况就原样保留部署：定时部署给出警告后跳过，不重启服务、不写 `.deployed-sha` / `.deployed-tag`，到下个更新间隔再检查；`FORCE=1` 时报错退出，同样不重启。当前 override 已写明镜像时，这一步在拉取之前完成。想让自动部署接管，移除固定镜像的那一项；想继续固定，就自行维护该镜像，并可把 `INTERVAL_H` 设为 `0`。项目配置无法解析时（`docker compose config` 失败），行为与以前相同。
+
 `HEALTH_ATTEMPTS`（默认 40）和 `HEALTH_DELAY_SECONDS`（默认 3）可调整就绪等待。健康检查要求主服务与管理服务都可响应，不能仅凭管理页的 302 判定部署成功。
 
 冷知识库启用时，健康检查还会使用生产 `AdminUsername` / `AdminPassword` 在容器内读取主服务的内存状态接口，要求 `tdbKnowledge.enabled`、`initialized` 和 `metaDb.open` 均为真，且维度与配置一致。因此启用冷库时需配置这两个管理员字段；凭据只在容器内存中用于认证，不会打印或写入部署模板。
