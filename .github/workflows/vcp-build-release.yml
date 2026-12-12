@@ -1071,9 +1071,13 @@ jobs:
 
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
-      backend_changed: ${{ needs.detect.outputs.backend }}
-      desktop_changed: ${{ needs.detect.outputs.desktop }}
-      mobile_changed: ${{ needs.detect.outputs.mobile }}
+      # 「这一端这次真的构建出来了」，不是「这一端这次该构建」。
+      # 部署只认前者：上游有更新但构建失败时，Release 里没有这一端的成品，
+      # 镜像也没有推送，照样去部署只会拉一个不存在的标签（2026-11-05），
+      # 或者什么都没装却显示部署成功（2026-11-28 之后的桌面端）。
+      backend_built: ${{ needs.backend.result == 'success' && 'true' || 'false' }}
+      desktop_built: ${{ needs.desktop.result == 'success' && 'true' || 'false' }}
+      mobile_built: ${{ needs.mobile.result == 'success' && 'true' || 'false' }}
 
     steps:
       - name: 生成版本标签
@@ -1355,12 +1359,12 @@ jobs:
   deploy-server:
     name: 部署服务端
     needs: [detect, release]
-    # 只有服务端真的重建了才推，没变就不重启线上服务
+    # 只有服务端真的重建了才推，没变或没构建成功就不重启线上服务
     if: |
       always()
       && !cancelled()
       && needs.release.result == 'success'
-      && needs.release.outputs.backend_changed == 'true'
+      && needs.release.outputs.backend_built == 'true'
     runs-on: [self-hosted, linux]
     timeout-minutes: 15
 
@@ -1399,11 +1403,12 @@ jobs:
   deploy-chat:
     name: 部署桌面端
     needs: [detect, release]
+    # 同上：这次没有桌面端成品就不去装
     if: |
       always()
       && !cancelled()
       && needs.release.result == 'success'
-      && needs.release.outputs.desktop_changed == 'true'
+      && needs.release.outputs.desktop_built == 'true'
     runs-on: [self-hosted, windows, local]
     timeout-minutes: 20
     # 客户端更新失败（本机网络、DNS、安装器等）不算构建失败：
