@@ -22,6 +22,22 @@ s = json.loads(p.read_text())
 a = sys.argv[1:]
 s['calls'].append(a)
 code = 0
+def declared_image(name):
+    path = pathlib.Path(name)
+    found = re.search(r'^\s+image:\s*(.*)$', path.read_text(), re.M) if path.exists() else None
+    if not found:
+        return None
+    value = found.group(1)
+    return json.loads(value) if value.startswith('"') else value
+def project_image(files=None):
+    # Later files win. `fixed_image` stands for a file that the project loads after the
+    # override; an explicit -f list replaces the project's own file set and leaves it out.
+    if files is None and s.get('fixed_image'):
+        return s['fixed_image']
+    image = None
+    for name in files or ['docker-compose.yml', 'docker-compose.override.yml']:
+        image = declared_image(name) or image
+    return image
 if a[:2] == ['compose', 'ps']:
     if '-q' in a: print('running-container')
 elif a[:1] == ['inspect']:
@@ -33,13 +49,20 @@ elif a[:1] == ['pull']:
 elif a[:2] == ['image', 'inspect']:
     print(s['images'][a[-1]])
 elif a[:2] == ['compose', 'up']:
-    override = pathlib.Path('docker-compose.override.yml').read_text()
-    value = re.search(r'^\s+image:\s*(.*)$', override, re.M).group(1)
-    ref = json.loads(value) if value.startswith('"') else value
+    ref = project_image()
     s['running_ref'], s['running_id'] = ref, s['images'][ref]
 elif a[:2] == ['compose', 'exec']:
     sys.stdin.read()
     code = int(os.environ.get('MOCK_HEALTH_FAIL', '0'))
+elif a[:1] == ['compose'] and 'config' in a and '--format' in a:
+    if os.environ.get('MOCK_CONFIG_FAIL') == '1':
+        print('mock: the project configuration cannot be resolved', file=sys.stderr)
+        code = 15
+    else:
+        files = [a[i + 1] for i, option in enumerate(a) if option == '-f'] or None
+        # Like the real command, the resolved configuration carries production settings.
+        print(json.dumps({'services': {'app': {'image': project_image(files),
+                                               'environment': {'API_Key': 'resolved-config-canary'}}}}))
 elif a[:1] == ['compose'] and 'config' in a:
     pass
 else:
@@ -119,7 +142,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((store.stat().st_uid, store.stat().st_gid), (source.stat().st_uid, source.stat().st_gid))
         self.assertEqual(source.stat().st_mode & 0o777, 0o750)
 
-    def run_script(self, pulled='sha256:new', health_fail=False):
+    def run_script(self, pulled='sha256:new', health_fail=False, fixed_image=None, config_fail=False):
         bash = shutil.which('bash')
         if not bash:
             self.skipTest('bash not installed')
@@ -133,11 +156,15 @@ class DeployTests(unittest.TestCase):
             wrapper.write_text('#!/usr/bin/env bash\n' + command + '\n', encoding='utf-8', newline='\n')
             wrapper.chmod(0o755)
         state = self.root / 'docker-state.json'
-        state.write_text(json.dumps({'running_ref': 'repo/same:abc', 'running_id': 'sha256:old',
-                                    'images': {'repo/same:abc': 'sha256:old'}, 'calls': []}))
+        images = {'repo/same:abc': 'sha256:old'}
+        running = fixed_image or 'repo/same:abc'
+        images.setdefault(running, 'sha256:kept')
+        state.write_text(json.dumps({'running_ref': running, 'running_id': images[running],
+                                    'images': images, 'fixed_image': fixed_image, 'calls': []}))
         env = dict(self.env, PATH=str(binary) + os.pathsep + os.environ['PATH'],
                    MOCK_IMPL=implementation.as_posix(), MOCK_STATE=state.as_posix(),
-                   MOCK_PULLED_ID=pulled, MOCK_HEALTH_FAIL=str(int(health_fail)))
+                   MOCK_PULLED_ID=pulled, MOCK_HEALTH_FAIL=str(int(health_fail)),
+                   MOCK_CONFIG_FAIL=str(int(config_fail)))
         result = subprocess.run([bash, str(HERE / 'update-server.sh')], env=env,
                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
         return result, json.loads(state.read_text())
@@ -172,6 +199,84 @@ class DeployTests(unittest.TestCase):
         result, state = self.run_script(pulled='sha256:old')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(any(a[:2] == ['compose', 'up'] for a in state['calls']))
+
+    # A compose file that the project loads after docker-compose.override.yml can fix the app
+    # image. The override cannot change what such a project runs, so the service must not be
+    # restarted and no deployed version may be recorded.
+    FIXED = 'repo/app:kept'
+
+    def assert_left_alone(self, result, state):
+        output = result.stdout + result.stderr
+        self.assertFalse(any(a[:2] == ['compose', 'up'] for a in state['calls']), output)
+        self.assertEqual((state['running_ref'], state['running_id']), (self.FIXED, 'sha256:kept'))
+        if self.old_override is None:
+            self.assertFalse(self.override.exists())
+        else:
+            self.assertEqual(self.override.read_text(), self.old_override)
+        self.assertFalse((self.base / '.deployed-sha').exists())
+        self.assertFalse((self.base / '.deployed-tag').exists())
+        self.assertIn(self.FIXED, result.stdout)
+        self.assertNotIn('resolved-config-canary', output)
+        self.assert_data_preserved()
+
+    def test_image_fixed_by_another_compose_file_is_left_alone_on_schedule(self):
+        self.env.update(FORCE='0', TARGET_IMAGE='repo/app:next', TARGET_SHA='next', TARGET_TAG='v-next',
+                        GITHUB_ACTIONS='true')
+        result, state = self.run_script(fixed_image=self.FIXED)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_left_alone(result, state)
+        # Found before anything was pulled or written, and reported where the run page shows it.
+        self.assertFalse(any(a[:1] == ['pull'] or a[:2] == ['image', 'tag'] for a in state['calls']))
+        self.assertFalse((self.base / '.deploy-backup').exists())
+        self.assertIn('::warning', result.stdout)
+        # Checked again after the usual interval, not on every scheduled run.
+        self.assertTrue((self.base / '.last-pull.at').read_text().strip().isdigit())
+
+    def test_forced_deploy_fails_without_restart_when_image_is_fixed_elsewhere(self):
+        self.env.update(TARGET_IMAGE='repo/app:next', TARGET_SHA='next', TARGET_TAG='v-next',
+                        GITHUB_ACTIONS='true')
+        result, state = self.run_script(fixed_image=self.FIXED)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_alone(result, state)
+        self.assertFalse(any(a[:1] == ['pull'] for a in state['calls']))
+        self.assertIn('::error', result.stdout)
+        self.assertFalse((self.base / '.last-pull.at').exists())
+
+    def check_fixed_image_found_with_the_new_override_in_place(self, old_override):
+        # Nothing to compare beforehand; the answer comes once the new override is written.
+        self.old_override = old_override
+        if old_override is None:
+            self.override.unlink()
+        else:
+            self.override.write_text(old_override)
+        self.env.update(FORCE='0', TARGET_IMAGE='repo/app:next', TARGET_SHA='next', TARGET_TAG='v-next')
+        result, state = self.run_script(fixed_image=self.FIXED)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_left_alone(result, state)
+        self.assertTrue((self.base / '.last-pull.at').is_file())
+
+    def test_fixed_image_is_found_when_the_old_override_names_no_image(self):
+        self.check_fixed_image_found_with_the_new_override_in_place(
+            'services:\n  app:\n    restart: unless-stopped\n')
+
+    def test_fixed_image_is_found_on_a_first_deployment_without_override(self):
+        self.check_fixed_image_found_with_the_new_override_in_place(None)
+
+    def test_project_fixed_to_the_target_image_itself_is_deployed(self):
+        self.env.update(FORCE='0', TARGET_IMAGE='repo/app:next', TARGET_TAG='v-next')
+        result, state = self.run_script(fixed_image='repo/app:next')
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual((state['running_ref'], state['running_id']), ('repo/app:next', 'sha256:new'))
+        self.assertEqual((self.base / '.deployed-tag').read_text().strip(), 'v-next')
+        self.assertNotIn('resolved-config-canary', output)
+
+    def test_unresolvable_project_configuration_deploys_as_before(self):
+        self.env.update(FORCE='0', TARGET_IMAGE='repo/app:next', TARGET_TAG='v-next')
+        result, state = self.run_script(config_fail=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((state['running_ref'], state['running_id']), ('repo/app:next', 'sha256:new'))
+        self.assertEqual((self.base / '.deployed-tag').read_text().strip(), 'v-next')
 
     def test_runtime_health_checks_configured_ports_and_actual_cold_database(self):
         node = shutil.which('node')
