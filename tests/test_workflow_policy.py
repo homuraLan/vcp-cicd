@@ -23,6 +23,22 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(len(notices), 1, "a failed client update must leave a visible warning")
         self.assertIn("::warning", notices[0]["run"])
 
+    def test_deploys_follow_what_was_built_not_what_was_due(self):
+        # A component can be due (upstream moved) and still fail to build. The release then
+        # has nothing for it: the image tag was never pushed, the installer is not attached.
+        jobs = load("vcp-build-release.yml")["jobs"]
+        release = jobs["release"]
+        for component, deploy in (("backend", "deploy-server"), ("desktop", "deploy-chat")):
+            with self.subTest(component=component):
+                self.assertIn(component, release["needs"])
+                built = release["outputs"][f"{component}_built"]
+                self.assertIn(f"needs.{component}.result == 'success'", built)
+                self.assertNotIn("needs.detect", built)
+                self.assertIn("release", jobs[deploy]["needs"])
+                condition = jobs[deploy]["if"]
+                self.assertIn(f"needs.release.outputs.{component}_built == 'true'", condition)
+                self.assertNotIn("needs.detect", condition)
+
     def test_manual_chat_sync_does_not_touch_the_server(self):
         flow = load("vcp-deploy-sync.yml")
         triggers = flow.get("on", flow.get(True))  # PyYAML reads the bare key `on` as True
